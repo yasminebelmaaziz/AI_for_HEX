@@ -39,6 +39,7 @@ class MyPlayer(PlayerHex):
         # Paramètres ajustables
         self.max_depth = 3          # Profondeur maximale de recherche (minimax)
         self.win_score = 10**6      # Valeur attribuée à une victoire/défaite
+        self._cost_cache: Dict[Tuple[int, str], int] = {} # Cache pour les coûts de connexion les plus courts
 
     
     # --------- calcule de la prochaine action (par minimax + alpha-bêta) ---------
@@ -53,6 +54,7 @@ class MyPlayer(PlayerHex):
         Returns:
             Action: The best action as determined by minimax.
         """
+        self._cost_cache.clear() # vider le cache avant chaque calcul d'action
         depth = self.max_depth
 
         # Récupération des coups légaux disponibles
@@ -67,11 +69,9 @@ class MyPlayer(PlayerHex):
             # Aucun coup possible (devrait être rare) → coup de secours
             return self._first_empty_as_action(current_state)
 
-        # Détermine quel joueur doit jouer
-        to_play = self.piece_type
 
         # Trier les coups pour améliorer les coupes alpha-bêta
-        # actions = self.fonction(current_state, actions)
+        actions = self._ordered_actions(current_state, actions)
 
         alpha, beta = -math.inf, math.inf
         best_val = -math.inf
@@ -80,7 +80,7 @@ class MyPlayer(PlayerHex):
         # Boucle principale sur tous les coups
         for a in actions:
             next_state = current_state.apply_action(a)
-            val = - self.minmax(next_state, depth - 1, -beta, -alpha, self._opponent(to_play))
+            val = - self.minmax(next_state, depth - 1, -beta, -alpha, self._opponent(self.piece_type))
             if val > best_val:
                 best_val = val
                 best_action = a
@@ -118,7 +118,7 @@ class MyPlayer(PlayerHex):
 
         # Si profondeur atteinte → évaluation heuristique
         if depth == 0:
-            return self._evaluation(state, to_play)
+            return self._evaluation(state)
 
         best_val = -math.inf
 
@@ -131,10 +131,10 @@ class MyPlayer(PlayerHex):
 
         if not actions:
             # Aucun coup possible → évaluation simple
-            return self._evaluation(state, to_play)
+            return self._evaluation(state)
 
         # Trier les coups pour améliorer les coupes alpha-bêta
-        # actions = self.fonction(current_state, actions)
+        actions = self._ordered_actions(state, actions)
 
         for a in actions:
             next_state = state.apply_action(a)
@@ -152,7 +152,7 @@ class MyPlayer(PlayerHex):
 
     # --------- Fonction pour l'heuristique ---------
     
-    def _evaluation(self, state: GameStateHex, to_play: str) -> float:
+    def _evaluation(self, state: GameStateHex) -> float:
         """
         Évalue un état du jeu pour le joueur `to_play`.
 
@@ -160,7 +160,7 @@ class MyPlayer(PlayerHex):
             - On estime la longueur minimale du chemin reliant les deux côtés du joueur.
             - Plus ce chemin est court pour moi et long pour l’adversaire, mieux c’est.
         """
-        me = to_play
+        me = self.piece_type
         opp = self._opponent(me)
 
         # Si l’état est terminal, on renvoie directement un score extrême
@@ -168,11 +168,11 @@ class MyPlayer(PlayerHex):
         if winner_player is not None:
             return self.win_score if winner_player == me else -self.win_score
 
-        env, (nrows, ncols) = self._env_and_dims(state)
+        env, dims = self._env_and_dims(state)
 
-        # Coûts de connexion calculés par Dijkstra
-        my_cost = self._shortest_path(state, env, (nrows, ncols), me)
-        opp_cost = self._shortest_path(state, env, (nrows, ncols), opp)
+        # Coûts de connexion calculés par BFS 0-1
+        my_cost = self._shortest_path_cached(state, env, dims, me)
+        opp_cost = self._shortest_path_cached(state, env, dims, opp)
 
         # Gestion des cas limites
         if my_cost >= INF and opp_cost >= INF:
@@ -187,6 +187,29 @@ class MyPlayer(PlayerHex):
 
 
     # --------- Calcul du chemin le plus court avec 0-1 BFS ---------
+    def _shortest_path_cached(
+        self,
+        state: GameStateHex,
+        env: Dict[Tuple[int, int], "Piece"],
+        dims: Tuple[int, int],
+        color: str,
+    ) -> int:
+        """
+        Version avec cache local : évite de recalculer le coût de connexion
+        pour le même état (rep) et la même couleur.
+        """
+        # On utilise l'objet rep comme identifiant d'état interne
+        rep = getattr(state, "rep", None)
+        key = (id(rep), color)
+
+        if key in self._cost_cache:
+            return self._cost_cache[key]
+
+        # Pas encore calculé : on appelle la vraie fonction
+        val = self._shortest_path(state, env, dims, color)
+        self._cost_cache[key] = val
+        return val
+
     def _shortest_path(
         self,
         state: GameStateHex,
@@ -264,6 +287,41 @@ class MyPlayer(PlayerHex):
 
     # --------- petites Fonctions permetant d'automatiser  ---------
 
+    def _ordered_actions(self, state: GameStateHex, actions: List[LightAction]) -> List[LightAction]:
+        """
+        Move ordering basé sur l'effet estimé du coup :
+        trie les actions par la valeur heuristique qu'elles produisent.
+        """
+        me = self.piece_type
+
+        scored = []
+        for a in actions:
+            ns = state.apply_action(a)
+            env,dims = self._env_and_dims(ns)
+
+            opp = self._opponent(me)
+
+            # coût avec cache
+            my_cost  = self._shortest_path_cached(ns, env, dims, me)
+            opp_cost = self._shortest_path_cached(ns, env, dims, opp)
+
+            # Heuristique locale
+            if my_cost >= INF and opp_cost >= INF:
+                h = 0
+            elif my_cost >= INF:
+                h = -10_000
+            elif opp_cost >= INF:
+                h = 10_000
+            else:
+                h = opp_cost - my_cost
+
+            scored.append((h, a))
+
+        # Le meilleur score d'abord (reverse=True)
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [a for (_, a) in scored]
+
+
     def _opponent(self, p: str) -> str:
         """Retourne la couleur opposée ('R' ↔ 'B')."""
         return "B" if p == "R" else "R"
@@ -337,11 +395,11 @@ class MyPlayer(PlayerHex):
             for j in range(ncols):
                 if env.get((i, j)) is None:
                     return LightAction({
-                        "piece": self._state_to_play_piece(state),
+                        "piece": self.piece_type,
                         "position": (i, j)
                     })
         # Si le plateau est plein (cas théorique)
         return LightAction({
-            "piece": self._state_to_play_piece(state),
+            "piece": self.piece_type,
             "position": (0, 0)
         })
