@@ -16,7 +16,7 @@ from seahorse.utils.custom_exceptions import MethodNotImplementedError
 
 
 INF = 10**9         # Valeur "infinie" utilisée pour les coûts bloqués
-
+Total_time_per_player = 60.0*15  # Temps total alloué par joueur (en secondes)
 
 
 class MyPlayer(PlayerHex):
@@ -37,10 +37,10 @@ class MyPlayer(PlayerHex):
         """
         super().__init__(piece_type, name)
         # Paramètres ajustables
-        self.max_depth = 3          # Profondeur maximale de recherche (minimax)
+        self.max_depth = 2          # Profondeur maximale de recherche (minimax)
         self.win_score = 10**6      # Valeur attribuée à une victoire/défaite
         self._cost_cache: Dict[Tuple[int, str], int] = {} # Cache pour les coûts de connexion les plus courts
-
+        self.current_remaining_time: float = 0.0
     
     # --------- calcule de la prochaine action (par minimax + alpha-bêta) ---------
 
@@ -55,7 +55,50 @@ class MyPlayer(PlayerHex):
             Action: The best action as determined by minimax.
         """
         self._cost_cache.clear() # vider le cache avant chaque calcul d'action
-        depth = self.max_depth
+
+        # 1) Si plateau presque vide -> ouverture automatique
+        env, (nrows, ncols) = self._env_and_dims(current_state)
+        not_empty_cells = len(env.values())
+        print(len(env.values()))
+
+        # Coup 1 : jouer le centre
+        if not_empty_cells == 0:
+            center = (nrows // 2, ncols // 2)
+            return LightAction({"piece": self.piece_type, "position": center})
+
+        # Coup 2-3 : patterns d'ouverture simples
+        if not_empty_cells <= 2:
+            # on essaie de jouer autour du centre
+            center = (nrows // 2, ncols // 2)
+            candidates = [
+                (center[0]-1, center[1]),
+                (center[0]+1, center[1]),
+                (center[0], center[1]-1),
+                (center[0], center[1]+1),
+            ]
+            for r, c in candidates:
+                if (r, c) in env and env[(r, c)] is None:
+                    return LightAction({"piece": self.piece_type, "position": (r, c)})
+
+
+        # --- gestion du temps ---
+        self.current_remaining_time = float(remaining_time)
+
+        # ratio de temps restant (entre 0 et 1)
+        ratio = self.current_remaining_time / Total_time_per_player
+
+        # profondeur adaptative (à ajuster selon la taille du plateau et les perfs)
+        if ratio > 0.6:
+            depth = 4          # début de partie : on peut se permettre plus profond
+        elif ratio > 0.25:
+            depth = 3          # milieu de partie
+            print(f"Remaining time: {self.current_remaining_time:.2f}s, ratio: {ratio:.2f}, depth: {depth}")
+        elif ratio > 0.10:
+            depth = 2          # un peu en pression
+        else:
+            depth = 1          # gros zeitnot : jouer très vite
+
+        depth = min(depth, self.max_depth)
 
         # Récupération des coups légaux disponibles
         try:
@@ -66,7 +109,7 @@ class MyPlayer(PlayerHex):
 
         actions = list(actions)
         if not actions:
-            # Aucun coup possible (devrait être rare) → coup de secours
+            # Aucun coup possible (devrait être rare) -> coup de secours
             return self._first_empty_as_action(current_state)
 
 
@@ -116,7 +159,7 @@ class MyPlayer(PlayerHex):
             else:
                 return -self.win_score
 
-        # Si profondeur atteinte → évaluation heuristique
+        # Si profondeur atteinte -> évaluation heuristique
         if depth == 0:
             return self._evaluation(state)
 
@@ -130,7 +173,7 @@ class MyPlayer(PlayerHex):
         actions = list(actions)
 
         if not actions:
-            # Aucun coup possible → évaluation simple
+            # Aucun coup possible -> évaluation simple
             return self._evaluation(state)
 
         # Trier les coups pour améliorer les coupes alpha-bêta
@@ -154,11 +197,13 @@ class MyPlayer(PlayerHex):
     
     def _evaluation(self, state: GameStateHex) -> float:
         """
-        Évalue un état du jeu pour le joueur `to_play`.
+        Évalue un état du jeu pour le joueur self.piece_type via une heuristique d'influence.
 
         Principe :
-            - On estime la longueur minimale du chemin reliant les deux côtés du joueur.
-            - Plus ce chemin est court pour moi et long pour l’adversaire, mieux c’est.
+            - On propage l'influence de chaque joueur à partir de :
+                * ses bords
+                * ses pierres
+            - On fait la somme de (influence_moi - influence_adversaire) sur tout le plateau.
         """
         me = self.piece_type
         opp = self._opponent(me)
@@ -170,156 +215,135 @@ class MyPlayer(PlayerHex):
 
         env, dims = self._env_and_dims(state)
 
-        # Coûts de connexion calculés par BFS 0-1
-        my_cost = self._shortest_path_cached(state, env, dims, me)
-        opp_cost = self._shortest_path_cached(state, env, dims, opp)
-
-        # Gestion des cas limites
-        if my_cost >= INF and opp_cost >= INF:
-            return 0.0
-        if my_cost >= INF:
-            return -10_000.0
-        if opp_cost >= INF:
-            return +10_000.0
-
-        # Plus la différence (opp - moi) est grande, mieux c’est pour moi
-        return float(opp_cost - my_cost)
+        # Score d'influence brut
+        influence_term = self._influence_score(state, env, dims, me)
+        return influence_term
 
 
-    # --------- Calcul du chemin le plus court avec 0-1 BFS ---------
-    def _shortest_path_cached(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], "Piece"],
-        dims: Tuple[int, int],
-        color: str,
-    ) -> int:
-        """
-        Version avec cache local : évite de recalculer le coût de connexion
-        pour le même état (rep) et la même couleur.
-        """
-        # On utilise l'objet rep comme identifiant d'état interne
-        rep = getattr(state, "rep", None)
-        key = (id(rep), color)
 
-        if key in self._cost_cache:
-            return self._cost_cache[key]
+    # --------- Calcul de la carte de densité  ---------
+    def _influence_score(
+            self,
+            state: GameStateHex,
+            env: Dict[Tuple[int, int], Piece],
+            dims: Tuple[int, int],
+            me: str,
+        ) -> float:
+            """
+            Score global basé sur la différence d'influence entre `me` et son adversaire.
+            """
+            opp = self._opponent(me)
+            infl_me = self._influence_map(state, env, dims, me)
+            infl_opp = self._influence_map(state, env, dims, opp)
 
-        # Pas encore calculé : on appelle la vraie fonction
-        val = self._shortest_path(state, env, dims, color)
-        self._cost_cache[key] = val
-        return val
+            nrows, ncols = dims
+            score = 0.0
+            for r in range(nrows):
+                for c in range(ncols):
+                    score += infl_me[r][c] - infl_opp[r][c]
 
-    def _shortest_path(
+            return score
+
+    def _influence_map(
         self,
         state: GameStateHex,
         env: Dict[Tuple[int, int], Piece],
         dims: Tuple[int, int],
         color: str,
-    ) -> int:
+    ) -> List[List[float]]:
         """
-        0-1 BFS du bord de départ au bord opposé :
-        - 'R' : haut -> bas
-        - 'B' : gauche -> droite
-        Coûts : allié = 0, vide = 1, ennemi = INF (infranchissable).
+        Calcule une carte d'influence pour `color`.
+
+        - Sources : 
+            * pierres de `color` (influence de base 1.0)
+            * cases sur les 2 bords à connecter pour ce joueur (influence de base 0.8)
+        - Propagation :
+            * décroissance exponentielle par distance (facteur decay < 1)
+            * ne traverse pas les pierres adverses
         """
         nrows, ncols = dims
-        dist = [[INF] * ncols for _ in range(nrows)]
-        dq = deque()  # (r, c)
+        opp = self._opponent(color)
 
-        def cell_cost(r: int, c: int, me: str) -> int:
-            v = env.get((r, c))
-            if v is None:
-                return 1  # case vide => il faudra jouer ici un coup
-            if getattr(v, "piece_type", None) == me:
-                return 0  # déjà à moi
-            return INF    # ennemi : bloqué
+        # Paramètres (à ajuster)
+        decay = 0.6       # facteur de décroissance par pas
+        min_influence = 0.05  # seuil sous lequel on arrête de propager
+        base_stone = 0.1
+        base_edge = 1.0
 
+        influence = [[0.0 for _ in range(ncols)] for _ in range(nrows)]
+        q = deque()
+
+        # 1. Sources = pierres existantes de ce joueur
+        for r in range(nrows):
+            for c in range(ncols):
+                v = env.get((r, c))
+                if v is not None and getattr(v, "piece_type", None) == color:
+                    if base_stone > influence[r][c]:
+                        influence[r][c] = base_stone
+                        q.append((r, c, base_stone, 0))  # (r, c, base, distance)
+
+        # 2. Sources = bords que le joueur doit connecter
         if color == "R":
-            # sources : ligne du haut (r = 0)
-            for j in range(ncols):
-                cc = cell_cost(0, j, "R")
-                if cc >= INF:
-                    continue
-                dist[0][j] = cc
-                if cc == 0:
-                    dq.appendleft((0, j))
-                else:
-                    dq.append((0, j))
+            # haut et bas
+            edges = [(0, c) for c in range(ncols)] + [(nrows - 1, c) for c in range(ncols)]
+        else:  # "B"
+            # gauche et droite
+            edges = [(r, 0) for r in range(nrows)] + [(r, ncols - 1) for r in range(nrows)]
 
-            def is_target(r: int, c: int) -> bool:
-                return r == nrows - 1
+        for (r, c) in edges:
+            v = env.get((r, c))
+            # On évite de mettre une source sur une pierre ennemie
+            if v is not None and getattr(v, "piece_type", None) == opp:
+                continue
+            if base_edge > influence[r][c]:
+                influence[r][c] = base_edge
+                q.append((r, c, base_edge, 0))
 
-        else:  # color == 'B'
-            # sources : colonne de gauche (c = 0)
-            for i in range(nrows):
-                cc = cell_cost(i, 0, "B")
-                if cc >= INF:
-                    continue
-                dist[i][0] = cc
-                if cc == 0:
-                    dq.appendleft((i, 0))   #exploration prioritairedes cases avec cout 0
-                else:
-                    dq.append((i, 0))
+        # 3. Propagation BFS avec décroissance
+        while q:
+            r, c, base, dist = q.popleft()
+            # influence actuelle à cette distance
+            cur_inf = base * (decay ** dist)
+            if cur_inf < min_influence:
+                continue
 
-            def is_target(r: int, c: int) -> bool:
-                return c == ncols - 1
-
-        while dq:
-            r, c = dq.popleft()
-            d = dist[r][c]
-            if is_target(r, c):
-                return d
             for nr, nc in self._neigh_positions(state, r, c):
-                w = cell_cost(nr, nc, color)
-                if w >= INF:
-                    continue  # ne pas traverser les ennemis
-                nd = d + w
-                if nd < dist[nr][nc]:
-                    dist[nr][nc] = nd
-                    if w == 0:
-                        dq.appendleft((nr, nc))
-                    else:
-                        dq.append((nr, nc))
+                cell = env.get((nr, nc))
+                # On ne traverse pas les pierres adverses
+                if cell is not None and getattr(cell, "piece_type", None) == opp:
+                    continue
 
-        return INF
+                new_inf = base * (decay ** (dist + 1))
+                if new_inf < min_influence:
+                    continue
+
+                if new_inf > influence[nr][nc] + 1e-9: # tolérance numérique on ajout 1e-9 pour éviter les égalités flottantes
+                    influence[nr][nc] = new_inf
+                    q.append((nr, nc, base, dist + 1))
+
+        return influence
+
+    
+
 
 
     # --------- petites Fonctions permetant d'automatiser  ---------
 
     def _ordered_actions(self, state: GameStateHex, actions: List[LightAction]) -> List[LightAction]:
         """
-        Move ordering basé sur l'effet estimé du coup :
-        trie les actions par la valeur heuristique qu'elles produisent.
+        Move ordering basé sur la valeur heuristique de l'état résultant.
+        Utilise la même fonction d'évaluation que le minimax.
         """
-        me = self.piece_type
-
         scored = []
         for a in actions:
             ns = state.apply_action(a)
-            env,dims = self._env_and_dims(ns)
-
-            opp = self._opponent(me)
-
-            # coût avec cache
-            my_cost  = self._shortest_path_cached(ns, env, dims, me)
-            opp_cost = self._shortest_path_cached(ns, env, dims, opp)
-
-            # Heuristique locale
-            if my_cost >= INF and opp_cost >= INF:
-                h = 0
-            elif my_cost >= INF:
-                h = -10_000
-            elif opp_cost >= INF:
-                h = 10_000
-            else:
-                h = opp_cost - my_cost
-
+            h = self._evaluation(ns)
             scored.append((h, a))
 
-        # Le meilleur score d'abord (reverse=True)
+        # On met d'abord les coups jugés meilleurs
         scored.sort(key=lambda x: x[0], reverse=True)
         return [a for (_, a) in scored]
+
 
 
     def _opponent(self, p: str) -> str:
@@ -403,3 +427,5 @@ class MyPlayer(PlayerHex):
             "piece": self.piece_type,
             "position": (0, 0)
         })
+    
+    
