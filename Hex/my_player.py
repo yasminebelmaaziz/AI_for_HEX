@@ -39,8 +39,11 @@ class MyPlayer(PlayerHex):
         # Paramètres ajustables
         self.max_depth = 2          # Profondeur maximale de recherche (minimax)
         self.win_score = 10**6      # Valeur attribuée à une victoire/défaite
-        self._cost_cache: Dict[Tuple[int, str], int] = {} # Cache pour les coûts de connexion les plus courts
+        self._cost_cache: Dict[Tuple[str, str], int] = {} # Cache pour les coûts de connexion les plus courts
         self.current_remaining_time: float = 0.0
+        self.connection_weight = 150.0
+        self.adjacency_weight = 15.0
+        self.bridge_weight = 8.0
     
     # --------- calcule de la prochaine action (par minimax + alpha-bêta) ---------
 
@@ -217,7 +220,30 @@ class MyPlayer(PlayerHex):
 
         # Score d'influence brut
         influence_term = self._influence_score(state, env, dims, me)
-        return influence_term
+
+        # Coût minimal pour relier les deux bords (type Dijkstra)
+        conn_me = self._connection_cost(state, env, dims, me)
+        conn_opp = self._connection_cost(state, env, dims, opp)
+
+        def _normalize_connection(cost: int) -> float:
+            if cost >= INF:
+                return 0.0
+            return 1.0 / (1.0 + cost)
+
+        conn_term = self.connection_weight * (
+            _normalize_connection(conn_me) - _normalize_connection(conn_opp)
+        )
+
+        # Légère récompense pour les groupes denses et les ponts virtuels
+        adj_me = self._adjacency_score(state, env, dims, me)
+        adj_opp = self._adjacency_score(state, env, dims, opp)
+        adjacency_term = self.adjacency_weight * (adj_me - adj_opp)
+
+        bridge_me = self._bridge_potential(state, env, dims, me)
+        bridge_opp = self._bridge_potential(state, env, dims, opp)
+        bridge_term = self.bridge_weight * (bridge_me - bridge_opp)
+
+        return influence_term + conn_term + adjacency_term + bridge_term
 
 
 
@@ -233,14 +259,26 @@ class MyPlayer(PlayerHex):
             Score global basé sur la différence d'influence entre `me` et son adversaire.
             """
             opp = self._opponent(me)
-            infl_me = self._influence_map(state, env, dims, me)
-            infl_opp = self._influence_map(state, env, dims, opp)
+            infl_me = self._influence_map(state, env, dims, me, use_edges=True)
+            infl_opp = self._influence_map(state, env, dims, opp, use_edges=False)
+
+            OPP_DOM_WEIGHT = 0.5  # pénalité quand l'adversaire domine
 
             nrows, ncols = dims
             score = 0.0
             for r in range(nrows):
                 for c in range(ncols):
-                    score += infl_me[r][c] - infl_opp[r][c]
+                    my_val = infl_me[r][c]
+                    opp_val = infl_opp[r][c]
+
+                    # score de base : mon influence
+                    cell_score = my_val
+
+                    # si l’adversaire a plus d’influence sur cette case, on pénalise
+                    if opp_val > my_val:
+                        cell_score -= OPP_DOM_WEIGHT * (opp_val - my_val)
+
+                    score += cell_score
 
             return score
 
@@ -250,13 +288,14 @@ class MyPlayer(PlayerHex):
         env: Dict[Tuple[int, int], Piece],
         dims: Tuple[int, int],
         color: str,
+        use_edges: bool = True,
     ) -> List[List[float]]:
         """
         Calcule une carte d'influence pour `color`.
 
         - Sources : 
             * pierres de `color` (influence de base 1.0)
-            * cases sur les 2 bords à connecter pour ce joueur (influence de base 0.8)
+            * éventuellement : cases sur les 2 bords à connecter (base_edge) si use_edges=True
         - Propagation :
             * décroissance exponentielle par distance (facteur decay < 1)
             * ne traverse pas les pierres adverses
@@ -265,10 +304,10 @@ class MyPlayer(PlayerHex):
         opp = self._opponent(color)
 
         # Paramètres (à ajuster)
-        decay = 0.6       # facteur de décroissance par pas
+        decay = 0.8       # facteur de décroissance par pas
         min_influence = 0.05  # seuil sous lequel on arrête de propager
-        base_stone = 0.1
-        base_edge = 1.0
+        base_stone = 1.0
+        base_edge = 0.8
 
         influence = [[0.0 for _ in range(ncols)] for _ in range(nrows)]
         q = deque()
@@ -282,22 +321,23 @@ class MyPlayer(PlayerHex):
                         influence[r][c] = base_stone
                         q.append((r, c, base_stone, 0))  # (r, c, base, distance)
 
-        # 2. Sources = bords que le joueur doit connecter
-        if color == "R":
-            # haut et bas
-            edges = [(0, c) for c in range(ncols)] + [(nrows - 1, c) for c in range(ncols)]
-        else:  # "B"
-            # gauche et droite
-            edges = [(r, 0) for r in range(nrows)] + [(r, ncols - 1) for r in range(nrows)]
+        # 2. Sources = bords que le joueur doit connecter (si use_edges=True)
+        if use_edges:
+            if color == "R":
+                # haut et bas
+                edges = [(0, c) for c in range(ncols)] + [(nrows - 1, c) for c in range(ncols)]
+            else:  # "B"
+                # gauche et droite
+                edges = [(r, 0) for r in range(nrows)] + [(r, ncols - 1) for r in range(nrows)]
 
-        for (r, c) in edges:
-            v = env.get((r, c))
-            # On évite de mettre une source sur une pierre ennemie
-            if v is not None and getattr(v, "piece_type", None) == opp:
-                continue
-            if base_edge > influence[r][c]:
-                influence[r][c] = base_edge
-                q.append((r, c, base_edge, 0))
+            for (r, c) in edges:
+                v = env.get((r, c))
+                # On évite de mettre une source sur une pierre ennemie
+                if v is not None and getattr(v, "piece_type", None) == opp:
+                    continue
+                if base_edge > influence[r][c]:
+                    influence[r][c] = base_edge
+                    q.append((r, c, base_edge, 0))
 
         # 3. Propagation BFS avec décroissance
         while q:
@@ -322,8 +362,92 @@ class MyPlayer(PlayerHex):
                     q.append((nr, nc, base, dist + 1))
 
         return influence
+    def _connection_cost(
+        self,
+        state: GameStateHex,
+        env: Dict[Tuple[int, int], Piece],
+        dims: Tuple[int, int],
+        color: str,
+    ) -> int:
+        """Retourne le coût minimal (nombre de pierres manquantes) pour connecter les bords."""
+        sig = self._board_signature(env, dims)
+        key = (sig, color)
+        if key in self._cost_cache:
+            return self._cost_cache[key]
 
-    
+        cost = self._shortest_connection_cost(state, env, dims, color)
+        self._cost_cache[key] = cost
+        return cost
+
+    def _shortest_connection_cost(
+        self,
+        state: GameStateHex,
+        env: Dict[Tuple[int, int], Piece],
+        dims: Tuple[int, int],
+        color: str,
+    ) -> int:
+        nrows, ncols = dims
+        opp = self._opponent(color)
+        dist = [[math.inf for _ in range(ncols)] for _ in range(nrows)]
+        pq: List[Tuple[int, Tuple[int, int]]] = []
+
+        if color == "R":
+            starts = [(0, c) for c in range(ncols)]
+            objectives = {(nrows - 1, c) for c in range(ncols)}
+        else:
+            starts = [(r, 0) for r in range(nrows)]
+            objectives = {(r, ncols - 1) for r in range(nrows)}
+
+        for r, c in starts:
+            cell = env.get((r, c))
+            if cell is not None and getattr(cell, "piece_type", None) == opp:
+                continue
+            base_cost = 0 if cell is not None and getattr(cell, "piece_type", None) == color else 1
+            dist[r][c] = base_cost
+            heapq.heappush(pq, (base_cost, (r, c)))
+
+        if not pq:
+            return INF
+
+        while pq:
+            cost, (r, c) = heapq.heappop(pq)
+            if cost > dist[r][c]:
+                continue
+            if (r, c) in objectives:
+                return cost
+
+            for nr, nc in self._neigh_positions(state, r, c):
+                cell = env.get((nr, nc))
+                if cell is not None:
+                    piece_type = getattr(cell, "piece_type", None)
+                    if piece_type == opp:
+                        continue
+                    step_cost = 0 if piece_type == color else 1
+                else:
+                    step_cost = 1
+
+                new_cost = cost + step_cost
+                if new_cost < dist[nr][nc]:
+                    dist[nr][nc] = new_cost
+                    heapq.heappush(pq, (new_cost, (nr, nc)))
+
+        return INF
+
+    def _board_signature(
+        self,
+        env: Dict[Tuple[int, int], Piece],
+        dims: Tuple[int, int],
+    ) -> str:
+        nrows, ncols = dims
+        chars: List[str] = []
+        for r in range(nrows):
+            for c in range(ncols):
+                cell = env.get((r, c))
+                if cell is None:
+                    chars.append(".")
+                else:
+                    chars.append(getattr(cell, "piece_type", "?"))
+        return "".join(chars)
 
 
 
@@ -428,4 +552,52 @@ class MyPlayer(PlayerHex):
             "position": (0, 0)
         })
     
-    
+    def _adjacency_score(
+        self,
+        state: GameStateHex,
+        env: Dict[Tuple[int, int], Piece],
+        dims: Tuple[int, int],
+        color: str,
+    ) -> int:
+        nrows, ncols = dims
+        seen_pairs = set()
+        score = 0
+
+        for r in range(nrows):
+            for c in range(ncols):
+                v = env.get((r, c))
+                if v is None or getattr(v, "piece_type", None) != color:
+                    continue
+                for nr, nc in self._neigh_positions(state, r, c):
+                    if (nr, nc) <= (r, c):
+                        # éviter de compter deux fois la même paire (A,B) / (B,A)
+                        continue
+                    nv = env.get((nr, nc))
+                    if nv is not None and getattr(nv, "piece_type", None) == color:
+                        pair = ((r, c), (nr, nc))
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            score += 1
+        return score
+
+    def _bridge_potential(
+        self,
+        state: GameStateHex,
+        env: Dict[Tuple[int, int], Piece],
+        dims: Tuple[int, int],
+        color: str,
+    ) -> int:
+        nrows, ncols = dims
+        bonus = 0
+        for r in range(nrows):
+            for c in range(ncols):
+                if env.get((r, c)) is not None:
+                    continue
+                allies = 0
+                for nr, nc in self._neigh_positions(state, r, c):
+                    neighbour = env.get((nr, nc))
+                    if neighbour is not None and getattr(neighbour, "piece_type", None) == color:
+                        allies += 1
+                if allies >= 2:
+                    bonus += 1
+        return bonus
