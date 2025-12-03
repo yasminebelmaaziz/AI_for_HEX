@@ -1,603 +1,280 @@
 from __future__ import annotations
+import json
+import time
 
-import math
-import heapq
-from typing import Dict, Generator, Iterable, List, Optional, Tuple
-from seahorse.game.light_action import LightAction
-from seahorse.game.game_layout.board import Board, Piece
-from collections import deque
-
-
-from player_hex import PlayerHex
-from seahorse.game.action import Action
-from seahorse.game.game_state import GameState
 from game_state_hex import GameStateHex
 from seahorse.utils.custom_exceptions import MethodNotImplementedError
 
 
-INF = 10**9         # Valeur "infinie" utilisée pour les coûts bloqués
-Total_time_per_player = 60.0*15  # Temps total alloué par joueur (en secondes)
-
+import heapq
+import math
+from player_hex import PlayerHex
+from seahorse.game.action import Action
+from seahorse.game.game_state import GameState
+from seahorse.game.light_action import LightAction
 
 class MyPlayer(PlayerHex):
     """
-    Player class for Hex game
-
-    Attributes:
-        piece_type (str): piece type of the player "R" for the first player and "B" for the second player
+    Joueur IA pour Hex utilisant Minimax Alpha-Beta et une heuristique de chemin (Dijkstra).
     """
 
-    def __init__(self, piece_type: str, name: str = "MyPlayer"):
+    def __init__(self, piece_type: str, name: str = "MasterAI", *args) -> None:
+        super().__init__(piece_type, name, *args)
+        # Définition de l'adversaire
+        self.opponent_type = "B" if piece_type == "R" else "R"
+        # Profondeur de recherche (2 ou 3 est recommandé pour Python sur 14x14)
+        self.search_depth = 2
+        
+        # --- INITIALISATION STATS ---
+        self.history = []
+
+    def compute_action(self, current_state: GameState, **kwargs) -> Action:
         """
-        Initialize the PlayerHex instance.
-
-        Args:
-            piece_type (str): Type of the player's game piece
-            name (str, optional): Name of the player (default is "bob")
+        Détermine le meilleur coup à jouer.
         """
-        super().__init__(piece_type, name)
-        # Paramètres ajustables
-        self.max_depth = 2          # Profondeur maximale de recherche (minimax)
-        self.win_score = 10**6      # Valeur attribuée à une victoire/défaite
-        self._cost_cache: Dict[Tuple[str, str], int] = {} # Cache pour les coûts de connexion les plus courts
-        self.current_remaining_time: float = 0.0
-        self.connection_weight = 150.0
-        self.adjacency_weight = 15.0
-        self.bridge_weight = 8.0
-    
-    # --------- calcule de la prochaine action (par minimax + alpha-bêta) ---------
+        # --- DEBUT MESURE STATS ---
+        start_time = time.time()
+        self.node_count = 0
+        self.total_branches = 0
+        self.search_calls = 0
 
-    def compute_action(self, current_state: GameState, remaining_time: int = 1e9, **kwargs) -> Action:
-        """
-        Use the minimax algorithm to choose the best action based on the heuristic evaluation of game states.
+        # Si c'est le tout premier coup, on joue au centre pour gagner du temps
+        if current_state.get_step() == 0:
+             dim = current_state.rep.dimensions[0]
+             center = (dim // 2, dim // 2)
+             return LightAction({"piece": self.piece_type, "position": center})
 
-        Args:
-            current_state (GameState): The current game state.
-
-        Returns:
-            Action: The best action as determined by minimax.
-        """
-        self._cost_cache.clear() # vider le cache avant chaque calcul d'action
-
-        # 1) Si plateau presque vide -> ouverture automatique
-        env, (nrows, ncols) = self._env_and_dims(current_state)
-        not_empty_cells = len(env.values())
-        print(len(env.values()))
-
-        # Coup 1 : jouer le centre
-        if not_empty_cells == 0:
-            center = (nrows // 2, ncols // 2)
-            return LightAction({"piece": self.piece_type, "position": center})
-
-        # Coup 2-3 : patterns d'ouverture simples
-        if not_empty_cells <= 2:
-            # on essaie de jouer autour du centre
-            center = (nrows // 2, ncols // 2)
-            candidates = [
-                (center[0]-1, center[1]),
-                (center[0]+1, center[1]),
-                (center[0], center[1]-1),
-                (center[0], center[1]+1),
-            ]
-            for r, c in candidates:
-                if (r, c) in env and env[(r, c)] is None:
-                    return LightAction({"piece": self.piece_type, "position": (r, c)})
-
-
-        # --- gestion du temps ---
-        self.current_remaining_time = float(remaining_time)
-
-        # ratio de temps restant (entre 0 et 1)
-        ratio = self.current_remaining_time / Total_time_per_player
-
-        # profondeur adaptative (à ajuster selon la taille du plateau et les perfs)
-        if ratio > 0.6:
-            depth = 4          # début de partie : on peut se permettre plus profond
-        elif ratio > 0.25:
-            depth = 3          # milieu de partie
-            print(f"Remaining time: {self.current_remaining_time:.2f}s, ratio: {ratio:.2f}, depth: {depth}")
-        elif ratio > 0.10:
-            depth = 2          # un peu en pression
-        else:
-            depth = 1          # gros zeitnot : jouer très vite
-
-        depth = min(depth, self.max_depth)
-
-        # Récupération des coups légaux disponibles
-        try:
-            actions: Iterable[LightAction] = current_state.get_possible_light_actions()
-        except AttributeError:
-            # Méthode de secours si l’interface ne définit pas get_possible_light_actions()
-            actions = current_state.generate_possible_light_actions()
-
-        actions = list(actions)
-        if not actions:
-            # Aucun coup possible (devrait être rare) -> coup de secours
-            return self._first_empty_as_action(current_state)
-
-
-        # Trier les coups pour améliorer les coupes alpha-bêta
-        actions = self._ordered_actions(current_state, actions)
-
-        alpha, beta = -math.inf, math.inf
+        # Lancer l'algorithme Minimax Alpha-Beta
+        # On maximise notre score
         best_val = -math.inf
-        best_action = actions[0]
+        best_move = None
+        
+        # On récupère les coups "intéressants" (voisins des pions existants) pour éviter de tout scanner
+        candidates = self.get_promising_moves(current_state)
 
-        # Boucle principale sur tous les coups
-        for a in actions:
-            next_state = current_state.apply_action(a)
-            val = - self.minmax(next_state, depth - 1, -beta, -alpha, self._opponent(self.piece_type))
+        # Alpha = meilleur score assuré pour nous, Beta = meilleur score assuré pour l'ennemi
+        alpha = -math.inf
+        beta = math.inf
+
+        for move in candidates:
+            # Simulation du coup
+            next_state = self.simulate_move(current_state, move, self.piece_type)
+            
+            # Appel récursif (Min)
+            val = self.min_value(next_state, self.search_depth - 1, alpha, beta)
+            
             if val > best_val:
                 best_val = val
-                best_action = a
-            if val > alpha:
-                alpha = val
-            if alpha >= beta:
-                # Élagage alpha-bêta : on coupe la recherche inutile
-                break
+                best_move = move
+            
+            # Mise à jour Alpha
+            alpha = max(alpha, best_val)
+            
+        # Si aucun coup n'a été trouvé (cas rare de fin de partie ou bug), on prend un coup au hasard
+        if best_move is None and candidates:
+            best_move = candidates[0]
+        elif best_move is None:
+             # Fallback ultime
+             for act in current_state.generate_possible_light_actions():
+                 return act
 
-        return best_action
+        # --- FIN MESURE ET SAUVEGARDE ---
+        elapsed_time = time.time() - start_time
+        # Calcul de la moyenne des branches explorées
+        avg_branching = (self.total_branches / self.search_calls) if self.search_calls > 0 else 0
+        
+        self.history.append({
+            "tour": current_state.get_step(),
+            "temps": elapsed_time,
+            "noeuds": self.node_count,
+            "branchement": avg_branching
+        })
 
-
-    # --------- Recherche par minmax récursif ---------
-
-    def minmax(self, state: GameStateHex, depth: int, alpha: float, beta: float, to_play: str) -> float:
-        """
-        Fonction récursive du minmax.
-
-        Args:
-            state (GameStateHex): État courant du jeu.
-            depth (int): Profondeur restante.
-            alpha, beta (float): Fenêtre alpha-bêta.
-            to_play (str): Couleur du joueur à jouer ('R' ou 'B').
-
-        Returns:
-            float: Valeur évaluée de cet état pour le joueur à jouer.
-        """
-        # Vérifie si l’état est terminal (gagnant/perdant)
-        winner_player = self._winner_player(state)
-        if winner_player is not None:
-            if winner_player == to_play:
-                return self.win_score
-            else:
-                return -self.win_score
-
-        # Si profondeur atteinte -> évaluation heuristique
-        if depth == 0:
-            return self._evaluation(state)
-
-        best_val = -math.inf
-
-        # Génère tous les coups possibles
+        # Sauvegarde dans le fichier JSON
         try:
-            actions: Iterable[LightAction] = state.get_possible_light_actions()
-        except AttributeError:
-            actions = state.generate_possible_light_actions()
-        actions = list(actions)
+            with open(f"stats_2{self.get_name()}.json", 'w') as f:
+                json.dump(self.history, f, indent=4)
+        except Exception as e:
+            print(f"Erreur lors de la sauvegarde des stats: {e}")
 
-        if not actions:
-            # Aucun coup possible -> évaluation simple
-            return self._evaluation(state)
+        return LightAction({"piece": self.piece_type, "position": best_move})
 
-        # Trier les coups pour améliorer les coupes alpha-bêta
-        actions = self._ordered_actions(state, actions)
+    def min_value(self, state, depth, alpha, beta):
+        # --- STATS: Compteur de noeuds ---
+        self.node_count += 1
+        
+        if depth == 0 or state.is_done():
+            return self.evaluate(state)
+        
+        value = math.inf
+        # Au tour de l'adversaire (Min)
+        candidates = self.get_promising_moves(state)
+        
+        # --- STATS: Facteur de branchement ---
+        self.total_branches += len(candidates)
+        self.search_calls += 1
+        
+        for move in candidates:
+            next_state = self.simulate_move(state, move, self.opponent_type)
+            value = min(value, self.max_value(next_state, depth - 1, alpha, beta))
+            
+            if value <= alpha:
+                return value # Élagage Alpha
+            beta = min(beta, value)
+            
+        return value
 
-        for a in actions:
-            next_state = state.apply_action(a)
-            val = - self.minmax(next_state, depth - 1, -beta, -alpha, self._opponent(to_play))
-            if val > best_val:
-                best_val = val
-            if val > alpha:
-                alpha = val
-            if alpha >= beta:
-                # Élagage : on interrompt la boucle
-                break
+    def max_value(self, state, depth, alpha, beta):
+        # --- STATS: Compteur de noeuds ---
+        self.node_count += 1
+        
+        if depth == 0 or state.is_done():
+            return self.evaluate(state)
+        
+        value = -math.inf
+        # A mon tour (Max)
+        candidates = self.get_promising_moves(state)
+        
+        # --- STATS: Facteur de branchement ---
+        self.total_branches += len(candidates)
+        self.search_calls += 1
+        
+        for move in candidates:
+            next_state = self.simulate_move(state, move, self.piece_type)
+            value = max(value, self.min_value(next_state, depth - 1, alpha, beta))
+            
+            if value >= beta:
+                return value # Élagage Beta
+            alpha = max(alpha, value)
+            
+        return value
 
-        return best_val
-
-
-    # --------- Fonction pour l'heuristique ---------
-    
-    def _evaluation(self, state: GameStateHex) -> float:
+    def simulate_move(self, state, position, p_type):
         """
-        Évalue un état du jeu pour le joueur self.piece_type via une heuristique d'influence.
-
-        Principe :
-            - On propage l'influence de chaque joueur à partir de :
-                * ses bords
-                * ses pierres
-            - On fait la somme de (influence_moi - influence_adversaire) sur tout le plateau.
+        Simule un coup sans utiliser les HeavyActions (trop lent).
+        On créé un 'faux' état léger pour l'évaluation.
+        ATTENTION : Cette méthode dépend de la structure interne de GameStateHex.
+        Pour être propre, on devrait utiliser state.apply_action(), mais on fait ici
+        une simulation légère pour la performance.
         """
-        me = self.piece_type
-        opp = self._opponent(me)
+        # On utilise la méthode officielle apply_action car elle gère la logique de copie
+        # C'est un peu coûteux mais sûr.
+        return state.apply_action(LightAction({"piece": p_type, "position": position}))
 
-        # Si l’état est terminal, on renvoie directement un score extrême
-        winner_player = self._winner_player(state)
-        if winner_player is not None:
-            return self.win_score if winner_player == me else -self.win_score
-
-        env, dims = self._env_and_dims(state)
-
-        # Score d'influence brut
-        influence_term = self._influence_score(state, env, dims, me)
-
-        # Coût minimal pour relier les deux bords (type Dijkstra)
-        conn_me = self._connection_cost(state, env, dims, me)
-        conn_opp = self._connection_cost(state, env, dims, opp)
-
-        def _normalize_connection(cost: int) -> float:
-            if cost >= INF:
-                return 0.0
-            return 1.0 / (1.0 + cost)
-
-        conn_term = self.connection_weight * (
-            _normalize_connection(conn_me) - _normalize_connection(conn_opp)
-        )
-
-        # Légère récompense pour les groupes denses et les ponts virtuels
-        adj_me = self._adjacency_score(state, env, dims, me)
-        adj_opp = self._adjacency_score(state, env, dims, opp)
-        adjacency_term = self.adjacency_weight * (adj_me - adj_opp)
-
-        bridge_me = self._bridge_potential(state, env, dims, me)
-        bridge_opp = self._bridge_potential(state, env, dims, opp)
-        bridge_term = self.bridge_weight * (bridge_me - bridge_opp)
-
-        return influence_term + conn_term + adjacency_term + bridge_term
-
-
-
-    # --------- Calcul de la carte de densité  ---------
-    def _influence_score(
-            self,
-            state: GameStateHex,
-            env: Dict[Tuple[int, int], Piece],
-            dims: Tuple[int, int],
-            me: str,
-        ) -> float:
-            """
-            Score global basé sur la différence d'influence entre `me` et son adversaire.
-            """
-            opp = self._opponent(me)
-            infl_me = self._influence_map(state, env, dims, me, use_edges=True)
-            infl_opp = self._influence_map(state, env, dims, opp, use_edges=False)
-
-            OPP_DOM_WEIGHT = 0.5  # pénalité quand l'adversaire domine
-
-            nrows, ncols = dims
-            score = 0.0
-            for r in range(nrows):
-                for c in range(ncols):
-                    my_val = infl_me[r][c]
-                    opp_val = infl_opp[r][c]
-
-                    # score de base : mon influence
-                    cell_score = my_val
-
-                    # si l’adversaire a plus d’influence sur cette case, on pénalise
-                    if opp_val > my_val:
-                        cell_score -= OPP_DOM_WEIGHT * (opp_val - my_val)
-
-                    score += cell_score
-
-            return score
-
-    def _influence_map(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-        color: str,
-        use_edges: bool = True,
-    ) -> List[List[float]]:
+    def get_promising_moves(self, state):
         """
-        Calcule une carte d'influence pour `color`.
-
-        - Sources : 
-            * pierres de `color` (influence de base 1.0)
-            * éventuellement : cases sur les 2 bords à connecter (base_edge) si use_edges=True
-        - Propagation :
-            * décroissance exponentielle par distance (facteur decay < 1)
-            * ne traverse pas les pierres adverses
+        Génère uniquement les coups adjacents aux pions existants.
+        Cela réduit drastiquement le facteur de branchement (de 196 à ~10-20).
         """
-        nrows, ncols = dims
-        opp = self._opponent(color)
+        env = state.rep.env
+        dim = state.rep.dimensions
+        candidates = set()
+        
+        # Si le plateau est vide, on retourne tout (mais géré par le cas initial normalement)
+        if not env:
+            return [(dim[0]//2, dim[1]//2)]
 
-        # Paramètres (à ajuster)
-        decay = 0.8       # facteur de décroissance par pas
-        min_influence = 0.05  # seuil sous lequel on arrête de propager
-        base_stone = 1.0
-        base_edge = 0.8
+        # On regarde tous les pions posés
+        for (r, c), piece in env.items():
+            # On regarde leurs voisins
+            neighbors = state.rep.get_neighbours(r, c)
+            for _, (_, (nr, nc)) in neighbors.items():
+                # Si le voisin est dans le plateau et vide
+                if 0 <= nr < dim[0] and 0 <= nc < dim[1]:
+                    if (nr, nc) not in env:
+                        candidates.add((nr, nc))
+        
+        # S'il n'y a pas de voisins vides (plateau plein ?), on renvoie les actions légales restantes
+        if not candidates:
+            return [act.data["position"] for act in state.generate_possible_light_actions()]
+            
+        return list(candidates)
 
-        influence = [[0.0 for _ in range(ncols)] for _ in range(nrows)]
-        q = deque()
+    def evaluate(self, state):
+        """
+        Fonction heuristique :
+        Score = (Distance la plus courte de l'ennemi) - (Ma distance la plus courte)
+        Si Score est positif, je suis en avance.
+        """
+        my_dist = self.dijkstra_distance(state, self.piece_type)
+        opp_dist = self.dijkstra_distance(state, self.opponent_type)
 
-        # 1. Sources = pierres existantes de ce joueur
-        for r in range(nrows):
-            for c in range(ncols):
-                v = env.get((r, c))
-                if v is not None and getattr(v, "piece_type", None) == color:
-                    if base_stone > influence[r][c]:
-                        influence[r][c] = base_stone
-                        q.append((r, c, base_stone, 0))  # (r, c, base, distance)
+        # Si ma distance est 0, j'ai gagné (score max)
+        if my_dist == 0:
+            return 10000
+        # Si distance ennemie est 0, j'ai perdu (score min)
+        if opp_dist == 0:
+            return -10000
+            
+        # On veut minimiser notre distance et maximiser celle de l'adversaire
+        return opp_dist - my_dist
 
-        # 2. Sources = bords que le joueur doit connecter (si use_edges=True)
-        if use_edges:
-            if color == "R":
-                # haut et bas
-                edges = [(0, c) for c in range(ncols)] + [(nrows - 1, c) for c in range(ncols)]
-            else:  # "B"
-                # gauche et droite
-                edges = [(r, 0) for r in range(nrows)] + [(r, ncols - 1) for r in range(nrows)]
+    def dijkstra_distance(self, state, player_type):
+        """
+        Calcule la distance minimale pour relier les deux bords pour un joueur donné.
+        Coût : 
+        - Case vide = 1
+        - Case occupée par moi = 0
+        - Case occupée par adversaire = Infini
+        """
+        env = state.rep.env
+        rows, cols = state.rep.dimensions
+        pq = [] # Priority Queue
+        dist_map = {} # Stocke la distance min pour chaque case
 
-            for (r, c) in edges:
-                v = env.get((r, c))
-                # On évite de mettre une source sur une pierre ennemie
-                if v is not None and getattr(v, "piece_type", None) == opp:
-                    continue
-                if base_edge > influence[r][c]:
-                    influence[r][c] = base_edge
-                    q.append((r, c, base_edge, 0))
-
-        # 3. Propagation BFS avec décroissance
-        while q:
-            r, c, base, dist = q.popleft()
-            # influence actuelle à cette distance
-            cur_inf = base * (decay ** dist)
-            if cur_inf < min_influence:
-                continue
-
-            for nr, nc in self._neigh_positions(state, r, c):
-                cell = env.get((nr, nc))
-                # On ne traverse pas les pierres adverses
-                if cell is not None and getattr(cell, "piece_type", None) == opp:
-                    continue
-
-                new_inf = base * (decay ** (dist + 1))
-                if new_inf < min_influence:
-                    continue
-
-                if new_inf > influence[nr][nc] + 1e-9: # tolérance numérique on ajout 1e-9 pour éviter les égalités flottantes
-                    influence[nr][nc] = new_inf
-                    q.append((nr, nc, base, dist + 1))
-
-        return influence
-    def _connection_cost(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-        color: str,
-    ) -> int:
-        """Retourne le coût minimal (nombre de pierres manquantes) pour connecter les bords."""
-        sig = self._board_signature(env, dims)
-        key = (sig, color)
-        if key in self._cost_cache:
-            return self._cost_cache[key]
-
-        cost = self._shortest_connection_cost(state, env, dims, color)
-        self._cost_cache[key] = cost
-        return cost
-
-    def _shortest_connection_cost(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-        color: str,
-    ) -> int:
-        nrows, ncols = dims
-        opp = self._opponent(color)
-        dist = [[math.inf for _ in range(ncols)] for _ in range(nrows)]
-        pq: List[Tuple[int, Tuple[int, int]]] = []
-
-        if color == "R":
-            starts = [(0, c) for c in range(ncols)]
-            objectives = {(nrows - 1, c) for c in range(ncols)}
-        else:
-            starts = [(r, 0) for r in range(nrows)]
-            objectives = {(r, ncols - 1) for r in range(nrows)}
-
-        for r, c in starts:
-            cell = env.get((r, c))
-            if cell is not None and getattr(cell, "piece_type", None) == opp:
-                continue
-            base_cost = 0 if cell is not None and getattr(cell, "piece_type", None) == color else 1
-            dist[r][c] = base_cost
-            heapq.heappush(pq, (base_cost, (r, c)))
-
-        if not pq:
-            return INF
+        # Initialisation selon la couleur (R = Vertical, B = Horizontal)
+        if player_type == 'R':
+            # Rouge veut relier Haut (row 0) vers Bas (row max)
+            # On ajoute toute la première ligne dans la file
+            target_row = rows - 1
+            for c in range(cols):
+                pos = (0, c)
+                cost = self.get_node_cost(pos, env, player_type)
+                if cost < math.inf:
+                    heapq.heappush(pq, (cost, pos))
+                    dist_map[pos] = cost
+        else: # 'B'
+            # Bleu veut relier Gauche (col 0) vers Droite (col max)
+            target_col = cols - 1
+            for r in range(rows):
+                pos = (r, 0)
+                cost = self.get_node_cost(pos, env, player_type)
+                if cost < math.inf:
+                    heapq.heappush(pq, (cost, pos))
+                    dist_map[pos] = cost
 
         while pq:
-            cost, (r, c) = heapq.heappop(pq)
-            if cost > dist[r][c]:
+            d, (r, c) = heapq.heappop(pq)
+
+            # Si on a trouvé un chemin plus court avant, on ignore
+            if d > dist_map.get((r, c), math.inf):
                 continue
-            if (r, c) in objectives:
-                return cost
 
-            for nr, nc in self._neigh_positions(state, r, c):
-                cell = env.get((nr, nc))
-                if cell is not None:
-                    piece_type = getattr(cell, "piece_type", None)
-                    if piece_type == opp:
+            # Vérification de victoire (bords opposés atteints)
+            if player_type == 'R' and r == target_row:
+                return d
+            if player_type == 'B' and c == target_col:
+                return d
+
+            # Exploration des voisins
+            neighbors = state.rep.get_neighbours(r, c)
+            for _, (_, (nr, nc)) in neighbors.items():
+                if 0 <= nr < rows and 0 <= nc < cols: # Dans le plateau
+                    step_cost = self.get_node_cost((nr, nc), env, player_type)
+                    if step_cost == math.inf:
                         continue
-                    step_cost = 0 if piece_type == color else 1
-                else:
-                    step_cost = 1
+                    
+                    new_dist = d + step_cost
+                    if new_dist < dist_map.get((nr, nc), math.inf):
+                        dist_map[(nr, nc)] = new_dist
+                        heapq.heappush(pq, (new_dist, (nr, nc)))
+        
+        return 999 # Pas de chemin possible (bloqué)
 
-                new_cost = cost + step_cost
-                if new_cost < dist[nr][nc]:
-                    dist[nr][nc] = new_cost
-                    heapq.heappush(pq, (new_cost, (nr, nc)))
-
-        return INF
-
-    def _board_signature(
-        self,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-    ) -> str:
-        nrows, ncols = dims
-        chars: List[str] = []
-        for r in range(nrows):
-            for c in range(ncols):
-                cell = env.get((r, c))
-                if cell is None:
-                    chars.append(".")
-                else:
-                    chars.append(getattr(cell, "piece_type", "?"))
-        return "".join(chars)
-
-
-
-    # --------- petites Fonctions permetant d'automatiser  ---------
-
-    def _ordered_actions(self, state: GameStateHex, actions: List[LightAction]) -> List[LightAction]:
-        """
-        Move ordering basé sur la valeur heuristique de l'état résultant.
-        Utilise la même fonction d'évaluation que le minimax.
-        """
-        scored = []
-        for a in actions:
-            ns = state.apply_action(a)
-            h = self._evaluation(ns)
-            scored.append((h, a))
-
-        # On met d'abord les coups jugés meilleurs
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [a for (_, a) in scored]
-
-
-
-    def _opponent(self, p: str) -> str:
-        """Retourne la couleur opposée ('R' ↔ 'B')."""
-        return "B" if p == "R" else "R"
-    
-
-
-    def _winner_player(self, state: GameStateHex) -> Optional[str]:
-        """
-        Si la partie est terminée, renvoie le type de pièce du gagnant ('R' ou 'B'), sinon None.
-        """
-        try:
-            if not state.is_done():
-                return None
-        except Exception:
-            return None
-
-        # Cherche le joueur gagnant via les scores
-        scores = getattr(state, "scores", None)
-        players = getattr(state, "players", None)
-        if not isinstance(scores, dict) or not isinstance(players, list) or len(players) < 2:
-            return None
-
-        for pl in players:
-            pl_id = getattr(pl, "id", None)
-            if pl_id is not None and scores.get(pl_id, 0.0) == 1:
-                return getattr(pl, "piece_type", None)
-
-        return None
-
-    def _neigh_positions(self, state: GameStateHex, r: int, c: int) -> Generator[Tuple[int, int], None, None]:
-        """
-        Retourne les positions voisines d’une cellule (r, c).
-        Utilise l’API du jeu si disponible.
-        """
-        neigh = state.get_neighbours(r, c)  # Dictionnaire {direction: (is_edge, (nr, nc))}
-        nrows, ncols = self._dims(state)
-        for _, (is_edge, pos) in neigh.items():
-            if is_edge:
-                continue  # On ignore les bords virtuels
-            nr, nc = pos
-            if 0 <= nr < nrows and 0 <= nc < ncols:
-                yield (nr, nc)
-        return
-
-    def _env_and_dims(self, state: GameStateHex):
-        """
-        Récupère l’environnement du plateau et ses dimensions.
-        """
-        rep = getattr(state, "rep", None)
-        try:
-            env = rep.get_env()
-        except Exception:
-            env = getattr(rep, "env", {})
-        try:
-            dims = rep.get_dimensions()
-        except Exception:
-            dims = getattr(rep, "dimensions", (0, 0))
-        return env, dims
-
-    def _dims(self, state: GameStateHex) -> Tuple[int, int]:
-        """Renvoie uniquement les dimensions du plateau."""
-        _, dims = self._env_and_dims(state)
-        return dims
-
-    def _first_empty_as_action(self, state: GameStateHex) -> LightAction:
-        """
-        Méthode de secours : renvoie une action sur la première case vide trouvée.
-        """
-        env, (nrows, ncols) = self._env_and_dims(state)
-        for i in range(nrows):
-            for j in range(ncols):
-                if env.get((i, j)) is None:
-                    return LightAction({
-                        "piece": self.piece_type,
-                        "position": (i, j)
-                    })
-        # Si le plateau est plein (cas théorique)
-        return LightAction({
-            "piece": self.piece_type,
-            "position": (0, 0)
-        })
-    
-    def _adjacency_score(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-        color: str,
-    ) -> int:
-        nrows, ncols = dims
-        seen_pairs = set()
-        score = 0
-
-        for r in range(nrows):
-            for c in range(ncols):
-                v = env.get((r, c))
-                if v is None or getattr(v, "piece_type", None) != color:
-                    continue
-                for nr, nc in self._neigh_positions(state, r, c):
-                    if (nr, nc) <= (r, c):
-                        # éviter de compter deux fois la même paire (A,B) / (B,A)
-                        continue
-                    nv = env.get((nr, nc))
-                    if nv is not None and getattr(nv, "piece_type", None) == color:
-                        pair = ((r, c), (nr, nc))
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            score += 1
-        return score
-
-    def _bridge_potential(
-        self,
-        state: GameStateHex,
-        env: Dict[Tuple[int, int], Piece],
-        dims: Tuple[int, int],
-        color: str,
-    ) -> int:
-        nrows, ncols = dims
-        bonus = 0
-        for r in range(nrows):
-            for c in range(ncols):
-                if env.get((r, c)) is not None:
-                    continue
-                allies = 0
-                for nr, nc in self._neigh_positions(state, r, c):
-                    neighbour = env.get((nr, nc))
-                    if neighbour is not None and getattr(neighbour, "piece_type", None) == color:
-                        allies += 1
-                if allies >= 2:
-                    bonus += 1
-        return bonus
+    def get_node_cost(self, pos, env, player_type):
+        piece = env.get(pos)
+        if piece is None:
+            return 1 # Case vide : coûte 1 coup pour la prendre
+        if piece.piece_type == player_type:
+            return 0 # Déjà à moi : coûte 0 (autoroute)
+        return math.inf # À l'adversaire : mur infranchissable
