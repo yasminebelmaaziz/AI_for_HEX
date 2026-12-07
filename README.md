@@ -18,7 +18,7 @@ Agent intelligent pour le jeu de **Hex** (plateau 14×14), développé dans le c
 
 ```
 .
-├── final_player.py           # ⭐ Agent final (V6, "DeepHexMaster") – version rendue
+├── final_player.py           # Agent final (V6, "DeepHexMaster") – version rendue
 ├── Report_Project.pdf        # Rapport du projet
 ├── Projet_Hex_A2025.pdf      # Énoncé du projet
 └── Hex/
